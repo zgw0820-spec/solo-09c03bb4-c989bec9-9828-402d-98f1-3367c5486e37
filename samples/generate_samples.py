@@ -11,6 +11,17 @@
                            #2 全幅 SOURCE 好帧 -> 播放态整幅恢复
                               但其 dispose=PREVIOUS，应用还原后画布回到
                               #1 之后的状态 -> 局部坏区仍为未知
+  short_recover.apng     短样片：8 帧、循环 1 次，演示代播版生成：
+                           #0 全幅坏帧（IDAT 内部像素流截断）
+                           #1 全幅 SOURCE 好帧（恢复整幅），dispose=PREVIOUS
+                           #2 处置还原后只更新局部块 U
+                              -> 代播版 U 用当前可信值，其余未知沿用 #1 播放值
+                           #3 局部坏帧 B（像素流截断）
+                           #4 在 B 内局部更新 B2
+                           #5 局部更新 C（BACKGROUND，播放后清空）
+                           #6 局部坏帧 D（PREVIOUS）
+                           #7 全幅 SOURCE 好帧（PREVIOUS，delay_den=0）
+                           #0 整幅坏帧从未可信，代播首帧应为整帧透明。
   truncated.apng         文件级数据块截断：fdAT 声明 4096 字节但只写 16 字节。
   bad_signature.apng     签名错误负例。
 
@@ -88,8 +99,12 @@ def fctl(
     return chunk(b"fcTL", data)
 
 
-def idat(img: Image.Image) -> bytes:
-    return chunk(b"IDAT", zlib.compress(_raw_scanlines(img), 9))
+def idat(img: Image.Image, *, truncate_stream: bool = False) -> bytes:
+    comp = zlib.compress(_raw_scanlines(img), 9)
+    if truncate_stream:
+        # 分块长度与 CRC 合法，仅内部 zlib 流被截断（帧级损坏，非容器截断）。
+        comp = comp[: max(12, len(comp) // 3)]
+    return chunk(b"IDAT", comp)
 
 
 def fdat(seq: int, img: Image.Image, *, truncate_stream: bool = False) -> bytes:
@@ -321,8 +336,136 @@ def build_damaged_restore() -> bytes:
     return bytes(out)
 
 
+SHORT_W, SHORT_H = 200, 140
+# 短样片里的局部区域（x, y, w, h）。
+#   #0 全幅坏帧；#1 全幅恢复；#2 U；#3 B；#4 B2；#5 C；#6 D；#7 全幅。
+SHORT_UPDATE_U = (60, 26, 60, 34)     # #2 处置还原后只更新的局部块
+SHORT_BAD_B = (132, 34, 56, 70)       # #3 局部坏帧（右侧，像素流截断）
+SHORT_UPDATE_B2 = (140, 42, 40, 28)   # #4 在 #3 坏区内的局部更新
+SHORT_UPDATE_C = (10, 106, 60, 24)    # #5 局部更新（BACKGROUND）
+SHORT_BAD_D = (142, 108, 48, 22)      # #6 局部坏帧（右下，PREVIOUS）
+SHORT_F1_TOP = (38, 74, 128, 255)
+SHORT_F1_BOTTOM = (20, 40, 74, 255)
+SHORT_FINAL_COLOR = (14, 20, 34, 255)
+
+
+def _solid(w: int, h: int, color) -> Image.Image:
+    return Image.new("RGBA", (w, h), color)
+
+
+def build_short_recover() -> bytes:
+    """短样片：坏帧 → 全幅恢复 → 处置还原后只更新局部。
+
+    帧序（8 帧，acTL num_plays=1，逐帧延时各不相同，末帧 delay_den=0）：
+
+      0  全幅像素流截断的坏帧（IDAT 内部 zlib 截断，分块/CRC 合法）
+         -> 全画布未知，代播版整帧透明（“从未可信”）
+      1  全幅 SOURCE 好帧（恢复整幅），dispose=PREVIOUS
+      2  处置还原后的下一帧：只更新局部块 U
+         -> 代播版 U 用当前可信值，其余未知沿用 #1 的上次可信播放值
+      3  局部坏帧 B（像素流截断）
+      4  只在 B 内更新局部块 B2
+      5  局部更新 C，dispose=BACKGROUND（播放后清空该块）
+      6  局部坏帧 D，dispose=PREVIOUS
+      7  全幅 SOURCE 好帧，dispose=PREVIOUS
+    """
+    out = bytearray(SIG)
+    out += ihdr(SHORT_W, SHORT_H)
+    out += actl(8, 1)  # 共 8 帧，播放 1 次（用于核对循环次数透传）
+
+    seq = 0
+
+    def add_fctl(w, h, x, y, dispose, delay_num, delay_den=100, blend=apng.BLEND_SOURCE) -> None:
+        nonlocal seq, out
+        out += fctl(seq, w, h, x, y, delay_num=delay_num, delay_den=delay_den,
+                    dispose=dispose, blend=blend)
+        seq += 1
+
+    def add_pixels(img: Image.Image, first: bool, truncate_stream: bool = False) -> None:
+        nonlocal seq, out
+        if first:
+            out += idat(img, truncate_stream=truncate_stream)
+        else:
+            out += fdat(seq, img, truncate_stream=truncate_stream)
+            seq += 1
+
+    # #0：全幅坏帧（IDAT 的 zlib 流截断）。像素全部不可信。
+    f0 = vertical_gradient(SHORT_W, SHORT_H, SHORT_F1_TOP, SHORT_F1_BOTTOM)
+    d = ImageDraw.Draw(f0)
+    text_left_fit(d, (12, 8), "SHORT SAMPLE  #0 ROTTEN", SHORT_W - 60, 15,
+                  fill=(225, 236, 252, 255))
+    add_fctl(SHORT_W, SHORT_H, 0, 0, apng.DISPOSE_NONE, 40)
+    add_pixels(f0, first=True, truncate_stream=True)
+
+    # #1：全幅 SOURCE 好帧，恢复整幅；PREVIOUS 处置后回到 #0 之后的缺损画布。
+    f1 = vertical_gradient(SHORT_W, SHORT_H, (44, 92, 156, 255), (20, 42, 84, 255))
+    d = ImageDraw.Draw(f1)
+    d.rectangle([0, 78, SHORT_W, SHORT_H], fill=(28, 62, 112, 255))
+    d.ellipse([96, 16, 154, 74], fill=(16, 185, 129, 255))
+    d.line([110, 50, 122, 62, 140, 34], fill=(245, 255, 250, 255), width=6, joint="curve")
+    text_left_fit(d, (12, 8), "SHORT SAMPLE  #1 FULL RECOVERED", SHORT_W - 30, 15,
+                  fill=(235, 245, 255, 255))
+    text_left_fit(d, (12, 78), "F1  FULL SOURCE  (dispose PREVIOUS)", SHORT_W - 20, 13,
+                  fill=(210, 230, 255, 255))
+    add_fctl(SHORT_W, SHORT_H, 0, 0, apng.DISPOSE_PREVIOUS, 60)
+    add_pixels(f1, first=False)
+
+    # #2：处置还原后的下一帧，只更新局部块 U。NONE 处置。
+    ux, uy, uw, uh = SHORT_UPDATE_U
+    f2 = _solid(uw, uh, (255, 183, 34, 255))
+    d = ImageDraw.Draw(f2)
+    d.rectangle([0, 0, uw - 1, uh - 1], outline=(120, 70, 0, 255), width=2)
+    text_center_fit(d, (0, 0, uw, uh), "F2 LOCAL UPDATE", 11, (70, 40, 0, 255))
+    add_fctl(uw, uh, ux, uy, apng.DISPOSE_NONE, 30)
+    add_pixels(f2, first=False)
+
+    # #3：局部坏帧 B（zlib 流截断）。fcTL / 分块长度 / CRC 都合法。
+    bx, by, bw, bh = SHORT_BAD_B
+    f3 = _solid(bw, bh, (200, 60, 60, 255))
+    d = ImageDraw.Draw(f3)
+    text_center_fit(d, (0, 0, bw, bh), "F3 BAD", 13, (255, 230, 225, 255))
+    add_fctl(bw, bh, bx, by, apng.DISPOSE_NONE, 40)
+    add_pixels(f3, first=False, truncate_stream=True)
+
+    # #4：只在 #3 坏区内部更新 B2。NONE。
+    gx, gy, gw, gh = SHORT_UPDATE_B2
+    f4 = _solid(gw, gh, (30, 190, 210, 255))
+    d = ImageDraw.Draw(f4)
+    text_center_fit(d, (0, 0, gw, gh), "F4", 13, (5, 50, 60, 255))
+    add_fctl(gw, gh, gx, gy, apng.DISPOSE_NONE, 50)
+    add_pixels(f4, first=False)
+
+    # #5：局部更新 C，BACKGROUND（播放后 C 区清空为透明）。
+    hx, hy, hw, hh = SHORT_UPDATE_C
+    f5 = _solid(hw, hh, (240, 240, 250, 255))
+    d = ImageDraw.Draw(f5)
+    text_center_fit(d, (0, 0, hw, hh), "F5 CLEAR", 11, (30, 30, 40, 255))
+    add_fctl(hw, hh, hx, hy, apng.DISPOSE_BACKGROUND, 60)
+    add_pixels(f5, first=False)
+
+    # #6：局部坏帧 D（右下），PREVIOUS。
+    dx, dy, dw, dh = SHORT_BAD_D
+    f6 = _solid(dw, dh, (170, 60, 200, 255))
+    d = ImageDraw.Draw(f6)
+    text_center_fit(d, (0, 0, dw, dh), "F6 BAD", 11, (245, 225, 255, 255))
+    add_fctl(dw, dh, dx, dy, apng.DISPOSE_PREVIOUS, 40)
+    add_pixels(f6, first=False, truncate_stream=True)
+
+    # #7：全幅 SOURCE 好帧；PREVIOUS；delay_den=0（按百分之一秒处理）。
+    f7 = _solid(SHORT_W, SHORT_H, SHORT_FINAL_COLOR)
+    d = ImageDraw.Draw(f7)
+    d.ellipse([56, 24, 144, 112], fill=(16, 185, 129, 255))
+    d.line([76, 68, 96, 88, 124, 46], fill=(255, 255, 255, 255), width=9, joint="curve")
+    text_center_fit(d, (0, 104, SHORT_W, 138), "F7 FINAL FULL FRAME", 15,
+                    (226, 232, 240, 255))
+    add_fctl(SHORT_W, SHORT_H, 0, 0, apng.DISPOSE_PREVIOUS, 30, delay_den=0)
+    add_pixels(f7, first=False)
+
+    out += chunk(b"IEND", b"")
+    return bytes(out)
+
+
 def build_truncated() -> bytes:
-    """文件级截断：完整签名/IHDR/acTL/首帧，随后一个 fdAT 声明 4096 但只有 16 字节。"""
     normal = build_normal()
     # 直接构造确定性的截断文件，避免依赖 normal 的具体切分点。
     out = bytearray(SIG)
@@ -348,12 +491,14 @@ def main() -> int:
     HERE.mkdir(parents=True, exist_ok=True)
     normal = build_normal()
     damaged = build_damaged_restore()
+    short = build_short_recover()
     truncated = build_truncated()
     bad_sig = build_bad_signature(normal)
 
     files = {
         "normal.apng": normal,
         "damaged_restore.apng": damaged,
+        "short_recover.apng": short,
         "truncated.apng": truncated,
         "bad_signature.apng": bad_sig,
     }
@@ -364,7 +509,7 @@ def main() -> int:
 
     # 自检：用引擎跑一遍，确认预期行为。
     print("\n-- engine self-check --")
-    for name in ("normal.apng", "damaged_restore.apng"):
+    for name in ("normal.apng", "damaged_restore.apng", "short_recover.apng"):
         an = apng.analyze((HERE / name).read_bytes(), filename=name)
         rep = apng.build_report(an)
         print(

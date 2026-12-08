@@ -8,7 +8,7 @@ import zlib
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageSequence
 
 import generate_samples as gen
 from app import apng
@@ -253,3 +253,173 @@ def test_mask_rects_merges_component() -> None:
             mask[y * 16 + x] = 1
     rects = apng.mask_rects(mask, 16, 16)
     assert rects == [apng.Rect(3, 2, 4, 3)]
+
+
+# ---------------------------------------------------------------------------
+# 代播版 APNG：可信像素照留 / 未知沿用上次可信播放值 / 从未可信填透明
+# ---------------------------------------------------------------------------
+
+def _decode_apng_frames(data: bytes) -> tuple[Image.Image, list[bytes]]:
+    img = Image.open(io.BytesIO(data))
+    frames = [fr.convert("RGBA").tobytes() for fr in ImageSequence.Iterator(img)]
+    return img, frames
+
+
+def _reference_standin_frames(analysis: apng.Analysis) -> list[bytes]:
+    """独立参考实现：对每个原帧取处置前播放态，按“上次可信播放值”填充。"""
+    W, H = analysis.width, analysis.height
+    last = bytearray(W * H * 4)
+    known = bytearray(W * H)
+    out: list[bytes] = []
+    for i in range(analysis.frame_count):
+        canvas, mask = apng.compose_state(analysis, i, "display")
+        frame = bytearray(W * H * 4)
+        for idx in range(W * H):
+            poff = idx * 4
+            if not mask[idx]:
+                frame[poff : poff + 4] = canvas[poff : poff + 4]
+                last[poff : poff + 4] = canvas[poff : poff + 4]
+                known[idx] = 1
+            elif known[idx]:
+                frame[poff : poff + 4] = last[poff : poff + 4]
+            # 从未可信：保持透明。
+        out.append(bytes(frame))
+    return out
+
+
+def _pixel(buf: bytes, width: int, x: int, y: int) -> tuple[int, int, int, int]:
+    off = (y * width + x) * 4
+    return tuple(buf[off : off + 4])  # type: ignore[return-value]
+
+
+@pytest.mark.parametrize("name", ["normal.apng", "damaged_restore.apng", "short_recover.apng"])
+def test_standin_matches_reference_and_container_shape(name: str) -> None:
+    an = apng.analyze(read_sample(name), name)
+    data = apng.build_standin_apng(an)
+    assert data[:8] == apng.PNG_SIGNATURE
+
+    # 画布尺寸、帧数、逐帧延时、循环次数与原片一致。
+    img, frames = _decode_apng_frames(data)
+    assert img.size == (an.width, an.height)
+    assert len(frames) == an.frame_count
+    expected_delays = [f.control.delay_ms for f in an.frames]
+    got_delays = [
+        round(fr.info["duration"]) for fr in ImageSequence.Iterator(Image.open(io.BytesIO(data)))
+    ]
+    assert got_delays == expected_delays
+    assert img.info.get("loop", 0) == (an.actl_plays or 0)
+
+    # 代播版容器结构合法：fcTL 数量与 acTL 一致，fcTL/fdAT 序列号连续递增。
+    with Image.open(io.BytesIO(data)) as parsed:
+        assert parsed.n_frames == an.frame_count
+    pos = 8
+    seq_values: list[int] = []
+    types: list[str] = []
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8].decode("latin1")
+        body = data[pos + 8 : pos + 8 + length]
+        if ctype == "fcTL":
+            seq_values.append(struct.unpack(">I", body[:4])[0])
+        elif ctype == "fdAT":
+            seq_values.append(struct.unpack(">I", body[:4])[0])
+        types.append(ctype)
+        pos += 12 + length
+        if ctype == "IEND":
+            break
+    assert types.count("fcTL") == an.frame_count
+    assert seq_values == list(range(len(seq_values)))
+    assert "acTL" in types and "IHDR" in types and "IEND" in types
+
+    # 像素语义与独立参考实现逐帧逐像素一致。
+    for i, expected in enumerate(_reference_standin_frames(an)):
+        assert frames[i] == expected, f"frame {i} pixel mismatch"
+
+    # 代播版自身经本引擎复检：全部帧完好、无未知区域。
+    recheck = apng.analyze(data, f"{name}.standin")
+    assert recheck.width == an.width and recheck.height == an.height
+    assert recheck.frame_count == an.frame_count
+    assert all(f.status == "ok" for f in recheck.frames)
+    report = apng.build_report(recheck)
+    assert report["summary"]["frames_with_unknown_display"] == 0
+    assert report["summary"]["frames_with_unknown_post"] == 0
+
+
+def test_standin_unknown_rules_on_short_sample() -> None:
+    an = apng.analyze(read_sample("short_recover.apng"), "short_recover.apng")
+    data = apng.build_standin_apng(an)
+    _, frames = _decode_apng_frames(data)
+    W = an.width
+
+    # #0 全幅坏帧：整帧未知且从未可信 -> 整帧透明。
+    assert set(frames[0]) == {0}
+
+    # #1 全幅好帧后的 #2：U 块当前可信，其余未知沿用 #1 的播放值。
+    f1_canvas, _ = apng.compose_state(an, 1, "display")
+    ux, uy, uw, uh = gen.SHORT_UPDATE_U
+    assert _pixel(frames[2], W, ux + 2, uy + 2) == (255, 183, 34, 255)
+    for (x, y) in ((5, 5), (100, 100), (150, 100)):
+        assert _pixel(frames[2], W, x, y) == _pixel(f1_canvas, W, x, y)
+
+    # 处置还原后 (#1 PREVIOUS 回到 #0 之后的全损画布) 的像素沿用 #1 完整播放值，
+    # 而不是被还原成透明 —— 体现“上次可信的播放值”。
+    assert _pixel(frames[2], W, 90, 120) == _pixel(f1_canvas, W, 90, 120)
+
+    # #3 坏帧区域 B：使用 #1 的上次可信播放值。
+    bx, by, bw, bh = gen.SHORT_BAD_B
+    assert _pixel(frames[3], W, bx + 3, by + 3) == _pixel(f1_canvas, W, bx + 3, by + 3)
+
+    # #4 在 B 内局部更新：更新块为当前可信值。
+    gx, gy, gw, gh = gen.SHORT_UPDATE_B2
+    assert _pixel(frames[4], W, gx + 2, gy + 2) == (30, 190, 210, 255)
+
+    # #6 坏帧 D：播放态未知，沿用 #1 全幅播放时的可信值（不是还原后的透明）。
+    dx, dy, dw, dh = gen.SHORT_BAD_D
+    assert _pixel(frames[6], W, dx + 2, dy + 2) == _pixel(f1_canvas, W, dx + 2, dy + 2)
+
+
+def test_standin_never_trusted_pixels_are_transparent() -> None:
+    """坏帧覆盖但从未被可信帧播放过：代播版填透明，而不是猜测颜色。"""
+    W, H = 48, 32
+    data = bytearray(gen.SIG)
+    data += gen.ihdr(W, H)
+    data += gen.actl(3, 0)
+    # #0：全幅坏帧 -> 整幅未知且从未可信。
+    data += gen.fctl(0, W, H, 0, 0, dispose=apng.DISPOSE_NONE)
+    data += gen.idat(_solid_image(W, H, (10, 20, 30, 255)), truncate_stream=True)
+    # #1：只更新左上 16×16 的局部好帧。
+    data += gen.fctl(1, 16, 16, 0, 0, dispose=apng.DISPOSE_NONE)
+    data += gen.fdat(2, _solid_image(16, 16, (200, 30, 30, 255)))
+    # #2：再一帧全幅好帧，验证到它之前仍沿用 #1 的局部可信值。
+    data += gen.fctl(3, W, H, 0, 0, dispose=apng.DISPOSE_NONE)
+    data += gen.fdat(4, _solid_image(W, H, (20, 180, 90, 255)))
+    data += gen.chunk(b"IEND", b"")
+    an = apng.analyze(bytes(data), "never-trusted.apng")
+
+    standin = apng.build_standin_apng(an)
+    _, frames = _decode_apng_frames(standin)
+
+    assert set(frames[0]) == {0}  # 整帧透明
+    # #1：左上局部可信，其余位置从未可信 -> 透明。
+    assert _pixel(frames[1], W, 2, 2) == (200, 30, 30, 255)
+    assert _pixel(frames[1], W, 30, 20) == (0, 0, 0, 0)
+    # #2：全幅可信帧，全部像素照留。
+    assert _pixel(frames[2], W, 30, 20) == (20, 180, 90, 255)
+
+
+def test_standin_uses_dispose_before_picture_not_post() -> None:
+    """代播帧取“处置前”播放画面：坏帧后的下一帧若未覆盖坏区，代播版保留上次可信值。"""
+    an = apng.analyze(read_sample("damaged_restore.apng"), "damaged_restore.apng")
+    data = apng.build_standin_apng(an)
+    _, frames = _decode_standin_frames_for(data)
+    W = an.width
+    x, y = gen.DAM_F0_SAMPLE
+    # #1 坏区在 #1 播放态未知；#0 曾在该处完整播放，故沿用 #0 的像素。
+    c0, _ = apng.compose_state(an, 0, "display")
+    assert _pixel(frames[1], W, x, y) == _pixel(c0, W, x, y)
+    # #2 播放态整幅补齐。
+    assert _pixel(frames[2], W, x, y) == gen.DAM_F2_COLOR
+
+
+def _decode_standin_frames_for(data: bytes) -> tuple[Image.Image, list[bytes]]:
+    return _decode_apng_frames(data)

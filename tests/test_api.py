@@ -186,3 +186,59 @@ def test_damaged_restore_sample_endpoint_flow() -> None:
 def test_sample_endpoint_unknown_id() -> None:
     r = client.post("/api/inspect/sample/does-not-exist.apng")
     assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# 代播版 APNG 下载
+# ---------------------------------------------------------------------------
+
+def test_standin_download_for_normal_and_short_samples() -> None:
+    for name, frames, plays, size in (
+        ("normal.apng", 5, 0, (360, 240)),
+        ("short_recover.apng", 8, 1, (200, 140)),
+    ):
+        r = client.post(f"/api/inspect/sample/{name}")
+        assert r.status_code == 200, r.text
+        aid = r.json()["analysis_id"]
+
+        dl = client.get(f"/api/analysis/{aid}/standin.apng")
+        assert dl.status_code == 200, dl.text
+        assert dl.headers["content-type"] == "image/apng"
+        assert "attachment" in dl.headers["content-disposition"]
+        assert dl.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+        img = Image.open(io.BytesIO(dl.content))
+        assert img.size == size
+        assert img.n_frames == frames
+        assert img.info.get("loop", 0) == plays
+
+        # 逐帧回读：代播版自身复检无坏帧、无未知区域。
+        from app import apng
+
+        recheck = apng.analyze(dl.content, f"{name}.standin")
+        assert recheck.frame_count == frames
+        rep = apng.build_report(recheck)
+        assert rep["summary"]["damaged_frames"] == 0
+        assert rep["summary"]["frames_with_unknown_display"] == 0
+
+
+def test_standin_available_for_damaged_session_and_unknown_aid() -> None:
+    r = client.post("/api/inspect/sample/damaged_restore.apng")
+    aid = r.json()["analysis_id"]
+    dl = client.get(f"/api/analysis/{aid}/standin.apng")
+    assert dl.status_code == 200
+    img = Image.open(io.BytesIO(dl.content))
+    assert img.size == (320, 200)
+    assert img.n_frames == 3
+    # 帧 #0 完好，代播首帧保留其像素（左上角是渐变底色，不透明）。
+    assert img.convert("RGBA").getpixel((5, 5))[3] == 255
+
+    assert client.get("/api/analysis/nope/standin.apng").status_code == 404
+
+
+def test_standin_cached_and_stable() -> None:
+    r = client.post("/api/inspect/sample/normal.apng")
+    aid = r.json()["analysis_id"]
+    a = client.get(f"/api/analysis/{aid}/standin.apng").content
+    b = client.get(f"/api/analysis/{aid}/standin.apng").content
+    assert a == b

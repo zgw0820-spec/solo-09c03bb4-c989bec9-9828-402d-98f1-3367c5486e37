@@ -890,6 +890,128 @@ def render_view_png(analysis: Analysis, index: int, mode: str = "display") -> by
 
 
 # ---------------------------------------------------------------------------
+# 代播版 APNG（供动效师重导前发片核对节奏）
+# ---------------------------------------------------------------------------
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _filter_none_scanlines(rgba: bytes, width: int, height: int) -> bytes:
+    """把紧密 RGBA 字节编码为 filter=None 的 PNG 扫描线。"""
+    stride = width * 4
+    out = bytearray()
+    for row in range(height):
+        out.append(0)
+        out.extend(rgba[row * stride : (row + 1) * stride])
+    return bytes(out)
+
+
+def build_standin_apng(analysis: Analysis) -> bytes:
+    """生成可独立播放的代播版 APNG。
+
+    每一帧对应原片该帧 **处置前** 的播放画面（``display`` 状态）：
+
+    * 可信像素原样保留；
+    * 未知像素沿用同一位置**上一次可信播放值**（来自更早帧的播放态，
+      不受后续 dispose 还原影响）；
+    * 从未出现过可信值的位置填透明。
+
+    画布尺寸、帧数、逐帧 ``delay_num/delay_den`` 与 ``acTL.num_plays``
+    与原片一致。代播版各帧改为整幅 SOURCE + ``DISPOSE_NONE``，因此不依赖
+    原片的局部区域与 dispose 语义即可独立播放；原片缺损仍只由验片页展示。
+    """
+    W, H = analysis.width, analysis.height
+    frames = analysis.frames
+    if not frames:
+        raise APNGError("no_frames", "文件中没有可代播的帧。")
+
+    plays = analysis.actl_plays
+    if plays is None:
+        # 无 acTL 时原文没有循环声明，代播版按“播放一次”处理。
+        plays = 1
+
+    out = bytearray(PNG_SIGNATURE)
+    out += _png_chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0))
+    out += _png_chunk(b"acTL", struct.pack(">II", len(frames), plays))
+
+    canvas = bytearray(W * H * 4)
+    # 初始画布为“已知透明”；只有曾以可信帧播放过的像素才留下可信值。
+    mask = bytearray(W * H)
+    last_trusted = bytearray(W * H * 4)
+    known_ever = bytearray(W * H)
+
+    seq = 0
+    for i, frame in enumerate(frames):
+        ctrl = frame.control
+        dispose = ctrl.dispose if ctrl is not None else DISPOSE_NONE
+        snapshot_canvas: Optional[bytes] = None
+        snapshot_mask: Optional[bytearray] = None
+        if dispose == DISPOSE_PREVIOUS:
+            snapshot_canvas = bytes(canvas)
+            snapshot_mask = bytearray(mask)
+
+        _render_frame(frame, canvas, mask, W, H)
+
+        # 本帧处置前的播放画面 -> 代播帧（未知处沿用上次可信播放值）。
+        safe = bytearray(W * H * 4)
+        if not any(mask):
+            # 整幅可信：直接照留，无需逐像素处理。
+            safe[:] = canvas
+            last_trusted[:] = canvas
+            known_ever[:] = b"\x01" * (W * H)
+        else:
+            for y in range(H):
+                row = y * W
+                off = row * 4
+                mrow = mask[row : row + W]
+                if not any(mrow):
+                    safe[off : off + W * 4] = canvas[off : off + W * 4]
+                    last_trusted[off : off + W * 4] = canvas[off : off + W * 4]
+                    known_ever[row : row + W] = b"\x01" * W
+                    continue
+                for x in range(W):
+                    idx = row + x
+                    poff = idx * 4
+                    if not mask[idx]:
+                        px = canvas[poff : poff + 4]
+                        safe[poff : poff + 4] = px
+                        last_trusted[poff : poff + 4] = px
+                        known_ever[idx] = 1
+                    elif known_ever[idx]:
+                        safe[poff : poff + 4] = last_trusted[poff : poff + 4]
+                    # 从未可信：safe 初值保持 (0,0,0,0) 透明。
+
+        delay_num = ctrl.delay_num if ctrl is not None else 0
+        delay_den = ctrl.delay_den if ctrl is not None else 100
+        compressed = zlib.compress(_filter_none_scanlines(safe, W, H), 6)
+        out += _png_chunk(
+            b"fcTL",
+            struct.pack(
+                ">IIIIIHHBB",
+                seq, W, H, 0, 0, delay_num, delay_den, DISPOSE_NONE, BLEND_SOURCE,
+            ),
+        )
+        seq += 1
+        if i == 0:
+            out += _png_chunk(b"IDAT", compressed)
+        else:
+            # 序列号与 fcTL 共用同一条 APNG 序列空间。
+            out += _png_chunk(b"fdAT", struct.pack(">I", seq) + compressed)
+            seq += 1
+
+        if dispose == DISPOSE_BACKGROUND and ctrl is not None:
+            _clear_canvas_rect(canvas, mask, W, ctrl.rect)
+        elif dispose == DISPOSE_PREVIOUS and snapshot_canvas is not None and snapshot_mask is not None:
+            canvas = bytearray(snapshot_canvas)
+            mask = snapshot_mask
+
+    out += _png_chunk(b"IEND", b"")
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
 # 报告
 # ---------------------------------------------------------------------------
 

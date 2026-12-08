@@ -37,6 +37,7 @@ const els = {
   toggleMask: $("#toggleMask"),
   toggleFrame: $("#toggleFrame"),
   rawFrameLink: $("#rawFrameLink"),
+  standinLink: $("#standinLink"),
   stageSpinner: $("#stageSpinner"),
   previewImg: $("#previewImg"),
   overlaySvg: $("#overlaySvg"),
@@ -331,6 +332,10 @@ function selectFrame(i) {
     els.rawFrameLink.classList.remove("disabled-link");
     els.rawFrameLink.title = "在新标签页打开该帧自身区域的 PNG";
   }
+
+  // 代播版下载：整份可用，坏帧不影响；链接随会话切换。
+  els.standinLink.href = `/api/analysis/${state.aid}/standin.apng`;
+  els.standinLink.title = "下载可独立播放的代播版 APNG（画布/帧数/延时/循环与原片一致）";
 }
 
 function loadFrameImage() {

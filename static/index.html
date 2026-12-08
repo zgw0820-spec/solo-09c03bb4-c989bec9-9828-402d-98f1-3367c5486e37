@@ -71,7 +71,12 @@
           <label class="check"><input id="toggleMask" type="checkbox" checked /> 未知区域框</label>
           <label class="check"><input id="toggleFrame" type="checkbox" checked /> 本帧区域框</label>
           <a id="rawFrameLink" class="btn-ghost small" href="#" target="_blank" rel="noopener">本帧原始像素 PNG</a>
+          <a id="standinLink" class="btn-ghost small standin-btn" href="#" download>下载代播版 APNG</a>
         </div>
+        <p class="standin-hint">
+          代播版可独立播放：可信像素照留；未知像素沿用同一位置上次可信的播放值，从未可信处填透明。
+          画布、帧数、逐帧延时与循环次数与原片相同。本页预览仍显示原片缺损。
+        </p>
         <div id="stage" class="stage">
           <div id="stageSpinner" class="spinner" hidden></div>
           <div id="imgWrap" class="img-wrap">

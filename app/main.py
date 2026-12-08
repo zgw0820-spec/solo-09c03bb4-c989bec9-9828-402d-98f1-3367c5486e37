@@ -13,13 +13,21 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import apng
-from .apng import APNGError, Analysis, build_frame_png, build_report, render_view_png
+from .apng import (
+    APNGError,
+    Analysis,
+    build_frame_png,
+    build_report,
+    build_standin_apng,
+    render_view_png,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(os.environ.get("APNG_STATIC_DIR", str(BASE_DIR / "static")))
@@ -43,6 +51,11 @@ SAMPLE_META: dict[str, dict] = {
         "kind": "fatal",
         "description": "末个数据块声明长度超出文件结尾，应报“数据块截断”，整份拒绝但不影响后续检查。",
     },
+    "short_recover.apng": {
+        "title": "短样片·坏帧恢复·局部更新 short_recover.apng",
+        "kind": "damaged",
+        "description": "8 帧循环 1 次：坏帧→全幅恢复；处置还原后只更新局部。演示代播版沿用上次可信播放值、从未可信处填透明。",
+    },
     "bad_signature.apng": {
         "title": "坏签名负例 bad_signature.apng",
         "kind": "fatal",
@@ -65,6 +78,8 @@ class Session:
     report: dict
     created_at: float = field(default_factory=time.time)
     image_cache: dict[tuple[int, str], bytes] = field(default_factory=dict)
+    standin_cache: Optional[bytes] = None
+    standin_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 SESSIONS: dict[str, Session] = {}
@@ -253,6 +268,33 @@ def frame_raw(aid: str, index: int) -> Response:
         )
     png = build_frame_png(frame.pixels, frame.control.width, frame.control.height)
     return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/analysis/{aid}/standin.apng", tags=["frames"])
+def standin_apng(aid: str) -> Response:
+    """下载代播版 APNG：可独立播放，画布/帧数/延时/循环与原片一致。"""
+    session = _get_session(aid)
+    if session.standin_cache is None:
+        with session.standin_lock:
+            if session.standin_cache is None:
+                try:
+                    session.standin_cache = build_standin_apng(session.analysis)
+                except APNGError as exc:
+                    raise HTTPException(status_code=400, detail=exc.message)
+    stem = Path(session.filename).stem or "sample"
+    ascii_name = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in stem)
+    quoted = quote(f"{stem}.standin.apng", safe="")
+    return Response(
+        content=session.standin_cache,
+        media_type="image/apng",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": (
+                f'attachment; filename="{ascii_name}.standin.apng"; '
+                f"filename*=UTF-8''{quoted}"
+            ),
+        },
+    )
 
 
 @app.get("/", include_in_schema=False)

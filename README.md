@@ -45,6 +45,7 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 | --- | --- | --- |
 | `normal.apng` | 正常 | 360×240，5 帧，全部 CRC/解压/滤波通过。`#0` 默认全幅底图；`#1` 局部橙块 `KEEP(NONE)`；`#2` 局部绿块 `BACKGROUND`（播放后 B 区清空为透明）；`#3` 局部紫块 `PREVIOUS`（还原后 C 区回到底图、B 区仍清空、A 区橙色保留）；`#4` 全幅 SOURCE 终帧。 |
 | `damaged_restore.apng` | 关键叙事 | 320×200，3 帧。`#0` 完好全幅底图；`#1` 局部矩形 `(60,48,150×104)` 的 **zlib 像素流被截断**（分块长度与 CRC 仍合法）→ 校验失败，仅该矩形标未知；`#2` 是**全幅 SOURCE 好帧且 dispose=PREVIOUS**：播放态整幅完整（坏区被补齐），切到「还原后画布」会还原到 `#1` 之后的快照，**局部坏区重新以斜纹显示为未知**。 |
+| `short_recover.apng` | 短样片 | 200×140，8 帧，环 1 次，逐帧延时各不相同（末帧 `delay_den=0`）。`#0` 全幅坏帧（**IDAT 内部 zlib 流截断**，整幅未知）；`#1` 全幅 SOURCE 好帧（整幅恢复，PREVIOUS）；`#2` 处置还原后**只更新局部块 U**（其余未知）；`#3` 局部坏帧 B；`#4` 只在 B 内更新小块 B2；`#5` 局部更新 C（BACKGROUND 播放后清空）；`#6` 局部坏帧 D（PREVIOUS）；`#7` 全幅好帧。用于演示代播版：「上次可信播放值」与「从未可信→透明」。 |
 | `truncated.apng` | 致命负例 | 签名/IHDR/acTL/首帧完整，随后一个 `fdAT` 声明长度 4096 但实际只写 16 字节、无 CRC → 接口返回 400 `truncated_chunk`，消息含块类型、声明长度、文件总长与缺失字节数。 |
 | `bad_signature.apng` | 致命负例 | 前 8 字节被替换为 `NOTPNG!!` → 接口返回 400 `bad_signature`，并打印实际文件头十六进制。 |
 
@@ -53,6 +54,9 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ### 建议的人工核查动线（对应验收叙事）
 
+0. 加载「短样片·坏帧恢复·局部更新」`short_recover.apng`：`#0` 全幅坏帧、`#3/#6`
+   局部坏帧；点「下载代播版 APNG」得到可独立播放的 8 帧文件（`#0` 整帧透明，
+   `#2/#3/#6` 的未知处沿用 `#1` 播放值）。
 1. 打开「坏帧·全幅补齐·还原缺损」样片，帧列表中 `#1` 带红色「缺损」徽标。
 2. 选中 `#1`：主图整幅合成画面中 `(60,48,150×104)` 为红/琥珀斜纹，右侧「缺损诊断」
    给出 `inflate` 阶段原因与覆盖区域；「问题帧清单」可点击跳转。
@@ -79,8 +83,23 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
   （状态点/区域/dispose/延迟）、文件信息（尺寸、帧数、循环、SHA-256、警告）。
 - 中栏：`播放态整幅`（合成到当前帧、应用当前帧 dispose 之前）与
   `还原后画布`（应用当前帧 dispose 之后）两种模式；未知区域虚线框、本帧 `fcTL`
-  区域蓝框的 SVG 叠加；当前帧元信息标签；缺损诊断卡；本帧原始区域 PNG 链接。
+  区域蓝框的 SVG 叠加；当前帧元信息标签；缺损诊断卡；本帧原始区域 PNG 链接；
+  **「下载代播版 APNG」**（可独立播放，见下节）。
 - 右栏：当前视图未知矩形清单（坐标/像素数）、问题帧清单（点击跳帧）、叙事操作提示。
+
+### 代播版 APNG
+
+`GET /api/analysis/{aid}/standin.apng`（页面中「下载代播版 APNG」按钮即此端点）生成
+供重导前发给同事核对节奏的可播放 APNG：
+
+- 每帧对应原片该帧**处置前**的播放画面（`display` 状态）。
+- **可信像素照留**；**未知像素沿用同一位置上一次可信的播放值**（来自更早帧的播放态，
+  不受后续 `PREVIOUS` 还原影响）；**从未出现过可信值的位置填透明** `(0,0,0,0)`。
+- 画布宽高、帧数、逐帧 `delay_num/delay_den` 与 `acTL.num_plays` 与原片一致。
+- 各帧改为整幅 SOURCE + `DISPOSE_NONE` 编码，因此可脱离原片的局部区域/dispose
+  语义独立播放；验片页本身仍只显示原片缺损（代播版仅作下载，不改变报告）。
+- 生成结果按会话缓存（同一会话多次下载字节一致），文件名
+  `<原片名>.standin.apng`。
 
 ### API
 
@@ -94,6 +113,7 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `GET /api/analysis/{aid}` | 取回报告。 |
 | `GET /api/analysis/{aid}/frames/{i}/image?mode=display\|post` | 当前帧整幅合成预览 PNG（未知区已烤入斜纹），结果按会话缓存。 |
 | `GET /api/analysis/{aid}/frames/{i}/raw` | 该帧自身 `fcTL` 区域的原始 RGBA PNG；坏帧返回 409 与原因。 |
+| `GET /api/analysis/{aid}/standin.apng` | 下载代播版 APNG（`image/apng` + attachment；可独立播放，元信息与原片一致）。 |
 
 错误体统一为 `{"error": {"code": ..., "message": ..., ...细节}}`（帧原始像素 409 除外，
 沿用 FastAPI `detail`）。致命错误码：`bad_signature`、`truncated_chunk_header`、
@@ -132,6 +152,11 @@ CRC）、`region`、`status`、`error{stage,message}`、`data_chunks`（偏移/�
    坐标随 `viewBox` 与图片显示尺寸对齐。
 5. **服务与前端**：同步路由跑在 FastAPI 线程池，解析不阻塞事件循环；每个请求独立，
    致命错误不建立会话、不影响后续上传；前端无构建步骤、无外部资源。
+6. **代播版生成**（`app/apng.py:build_standin_apng`）：按原片 `compose_state(..., "display")`
+   重放每帧处置前画面，维护一份独立的「上次可信播放值」缓冲：当前可信像素即时写入，
+   未知像素优先取该缓冲（从未可信则透明），整帧成功后按整幅 SOURCE + `DISPOSE_NONE`
+   编码为 IDAT/fdAT；`acTL` 沿用原片 `num_plays`，`fcTL` 逐帧沿用原片
+   `delay_num/delay_den`，画布尺寸与帧数不变。
 
 ---
 
@@ -140,13 +165,16 @@ CRC）、`region`、`status`、`error{stage,message}`、`data_chunks`（偏移/�
 - 依赖：本机 Python 3.11 以用户级安装 FastAPI 0.165.2 / Uvicorn 0.56.0 /
   Pillow 13.0.0 / python-multipart / pytest 9.2 / httpx 0.29；容器目标为
   `python:3.12-slim`，`requirements.txt` 锁定同一组版本。
-- **自动化测试：`python -m pytest tests/ -q` → 21 passed**
-  （引擎 12 项：签名/空文件/截断/块头截断/格式拒绝、正常样片全部 dispose 像素断言、
+- **自动化测试：`python -m pytest tests/ -q` → 30 passed**
+  （引擎 15 项：签名/空文件/截断/块头截断/格式拒绝、正常样片全部 dispose 像素断言、
   预览 PNG 有效性、关键叙事蒙版与渲染像素、坏签名样片、CRC 坏块帧级隔离+后续全幅恢复、
-  蒙版连通域；API 9 项：健康页/静态/样片列表与路径守卫/下载、上传报告与逐帧 PNG/raw、
-  截断+坏签名 400 后正常上传 200、空上传 400、叙事样片端到端、未知样片 404）。
+  蒙版连通域、**代播版 3 份样片与独立参考实现逐像素一致 + 容器元信息 + 复检无未知**、
+  **代播版未知填充规则（沿用上次可信播放值）**、**从未可信→透明**；
+  API 15 项：健康页/静态/样片列表与路径守卫/下载、上传报告与逐帧 PNG/raw、
+  截断+坏签名 400 后正常上传 200、空上传 400、叙事样片端到端、未知样片 404、
+  **代播版下载（正常+短样片元信息/逐帧复检、坏帧会话、404、缓存稳定）**）。
 - **真实 uvicorn 试跑关键操作**（`uvicorn app.main:app --host 127.0.0.1 --port 8000`）：
-  - `GET /healthz` → 200；`GET /api/samples` → 4 份样片。
+  - `GET /healthz` → 200；`GET /api/samples` → 5 份样片（含新增短样片）。
   - 叙事样片 `POST /api/inspect/sample/damaged_restore.apng` → 200；
     报告 `#1 damaged/inflate`、未知矩形 `{60,48,150,104}`；`#2 display` 无未知、
     `#2 post` 未知矩形复现；帧图 `mode=display/post` 均 200 `image/png`；
@@ -160,22 +188,41 @@ CRC）、`region`、`status`、`error{stage,message}`、`data_chunks`（偏移/�
     `#3 post` 的 C 槽中心还原为底图 `(26,49,89,255)`、A 槽保持橙色。
   - 对渲染图做了人工目视检查：完整补齐帧、还原后斜纹坏区、正常样片三槽位与
     清空/还原结果均符合预期。
+- **代播版下载实测（真实 uvicorn + HTTP 下载 + 逐帧回读）**：
+  - `normal.apng`：`POST /api/inspect/sample/normal.apng` → `GET .../standin.apng`
+    → 200 `image/apng`，`Content-Disposition: attachment; filename="normal.standin.apng"`；
+    Pillow 回读 5 帧、360×240、循环 0，逐帧 `duration` `[1000,300,300,300,600]` 与原片一致。
+  - `short_recover.apng`：同上 → 8 帧、200×140、循环 1，逐帧 `duration`
+    `[400,600,300,400,500,600,400,300]`（末帧 `delay_den=0`）与原片一致。
+  - 逐帧逐像素对照「原片处置前播放态 + 独立参考填充算法」：两份样片
+    **可信像素不一致 0、未知填充不一致 0**。
+  - 抽样：短样片 `#0` 全幅坏帧代播为整帧透明；`#2` 局部块 U=`(255,183,34,255)`，
+    其余未知沿用 `#1` 播放值（如 `(5,5)=(43,90,153,255)`）；`#3` 坏区 B 沿用 `#1`
+    的 `(245,255,250,255)`；`#4` B 内更新为 `(30,190,210,255)`；`#7` 终帧全幅
+    `(14,20,34,255)`。代播文件再用本引擎复检：全部帧 `ok`、未知矩形 0。
+  - 负例不受影响：截断/坏签名仍 400，随后正常样片 200；未知会话代播端点 404。
 - **前端接线冒烟**：因环境无浏览器，使用 jsdom 24 加载真实 `static/index.html` 与
   `app.js`，`fetch` 打到正在运行的 uvicorn，模拟点样片、跳帧、切模式、按钮/末帧禁用、
-  负例横幅与关闭，**27 项断言全部通过**。该冒烟过程中发现并修复了两个真实前端问题：
-  `els` 漏映射 `overlaySvg` 导致 `selectFrame` 中断、`scrollIntoView` 在部分环境缺失
-  未加守卫；另加了图片请求序号防竞态与加载圈居中。
-- **Compose/Docker**：本沙箱未安装 docker CLI 且无 Docker 守护进程（也无
-  `/var/run/docker.sock`），因此未在本机实际 `docker compose build/up`；
-  已用 PyYAML 校验 `docker-compose.yml` 结构与端口/卷/构建上下文，并逐项核对
-  `Dockerfile` 指令；应用已用与容器 `CMD` 相同的 `uvicorn app.main:app` 方式实跑验证。
+  负例横幅与关闭；本轮新增 **14 项断言**（5 个样片 chip、加载短样片后 8 帧列表与
+  「下载代播版 APNG」链接、真实下载 200 且 `image/apng` + PNG 签名、问题帧计数=3、
+  切到正常样片后计数=0）全部通过。历史记录：该冒烟曾发现并修复两个真实前端问题
+  （`els` 漏映射 `overlaySvg` 导致 `selectFrame` 中断、`scrollIntoView` 缺失守卫）。
+- **Compose/Docker**：本沙箱仍是容器内环境（无 CAP_SYS_ADMIN、不能创建 user namespace），
+  `dockerd` 直接启动报“needs root privileges”，rootless 亦无法建立命名空间，
+  故无法真正 `docker compose up`。本轮改用**官方 Docker Compose v2.29.7 CLI**
+  执行 `docker-compose -f docker-compose.yml config` → 解析成功（端口 8000:8000、
+  `./samples:/app/samples:ro`、构建上下文 `/workspace`、环境变量均正确）；
+  并按镜像布局（`/tmp/image-root` 内只有 `app/ static/ samples/ requirements.txt`）
+  以容器 `CMD` 同款命令 `uvicorn app.main:app --host 127.0.0.1 --port 8000` 启动，
+  通过 HTTP 完成样片加载、代播下载、负例与恢复的端到端检查。
 
 ---
 
 ## 六、余项与限制
 
-1. 本沙箱无 Docker 运行时，镜像构建与 `docker compose up` 的端到端容器验证需在
-   装有 Docker/Compose 的环境执行（配置已按标准写法提供，依赖均有对应 wheel）。
+1. 本沙箱无 Docker 运行时（无守护进程/特权），镜像构建与 `docker compose up` 的
+   端到端容器验证需在装有 Docker/Compose 的环境执行（Compose 文件已用官方 CLI 校验，
+   依赖均有对应 wheel，应用按镜像布局实跑过）。
 2. 解码器只保证题目要求的 8-bit RGBA、非交错、SOURCE profile；遇到其他格式会返回
    `unsupported_format` 而不是尝试通用解码（避免损坏语义下的误判）。OVER 合成做了
    保守实现，但随附样片全部为 SOURCE。
@@ -183,5 +230,9 @@ CRC）、`region`、`status`、`error{stage,message}`、`data_chunks`（偏移/�
    重新上传（验片本身是一次性上传+反复跳看，单进程足够）。
 4. 未做真实浏览器截图/视觉回归；前端经 jsdom 接线冒烟与静态语法检查，建议在
    目标浏览器中按「人工核查动线」再点一遍。
-5. 样片为程序化生成的确定性夹具；若后续要扩充真实受损样片，可直接放入
+5. 代播版每帧按整幅 SOURCE 重编码，文件体积会大于原片（正常样片 13 KiB → 38 KiB；
+   短样片 8 KiB → 29 KiB），换来的是不依赖原片局部/dispose 结构的独立播放。
+   超大画布 + 多帧（如 1000×800 × 30 帧）生成约需数秒，首次下载时按会话缓存，
+   大文件建议在非阻塞场景下预览。
+6. 样片为程序化生成的确定性夹具；若后续要扩充真实受损样片，可直接放入
    `samples/`（`.apng`），`/api/samples` 会自动列出（未知文件使用通用描述）。
